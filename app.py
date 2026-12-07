@@ -83,9 +83,11 @@ DEFAULTS = {
 }
 EDITABLES = ("modo", "minutos_revision", "minutos_alerta_990")
 
-LOCK = threading.Lock()
+LOCK = threading.Lock()          # solo el revisor de fondo habla con Redwood
+QLOCK = threading.Lock()         # para preparar archivos (rápido, nunca usa la red)
+WAKE = threading.Event()         # "despierta" al revisor para que trabaje YA
 SIN_DISCO = EN_NUBE and not os.environ.get("DATA_DIR")
-STATE = {"ultima_revision": None, "ultimo_error": None, "ultimo_correo_error": 0}
+STATE = {"revisando": False, "ultima_revision": None, "ultimo_error": None, "ultimo_correo_error": 0}
 LOGIN_FAILS = {}   # ip -> [tiempos de intentos fallidos]
 
 CODE_ES = {
@@ -373,12 +375,30 @@ class RealSFTP:
                                  ("sftp_password", "SFTP_PASSWORD")) if not cfg[k]]
         if faltan:
             raise RuntimeError("Faltan variables del sFTP: %s" % ", ".join(faltan))
-        # Tiempo límite: si Redwood no responde, nos rendimos en vez de quedarnos trabados
-        sock = socket.create_connection((cfg["sftp_host"], int(cfg["sftp_port"])), timeout=30)
+        host, port = cfg["sftp_host"], int(cfg["sftp_port"])
+        # Tiempo límite en cada paso: si Redwood no responde, nos rendimos en vez de quedarnos trabados
+        try:
+            sock = socket.create_connection((host, port), timeout=30)
+        except OSError as e:
+            raise RuntimeError("No se pudo abrir conexión con %s:%d (%s). Si es 'timed out', "
+                               "probablemente Redwood bloquea la IP del servidor." % (host, port, e))
         self.t = paramiko.Transport(sock)
         self.t.banner_timeout = 30
         self.t.auth_timeout = 30
-        self.t.connect(username=cfg["sftp_usuario"], password=cfg["sftp_password"])
+        try:
+            self.t.start_client(timeout=30)                 # saludo y cifrado: máx. 30 s
+        except Exception as e:
+            self.t.close()
+            raise RuntimeError("Se conectó a %s:%d pero el servidor no respondió al saludo SFTP en 30 s (%s). "
+                               "Puede ser bloqueo por IP o servidor caído." % (host, port, type(e).__name__))
+        try:
+            self.t.auth_password(cfg["sftp_usuario"], cfg["sftp_password"])
+        except paramiko.AuthenticationException:
+            self.t.close()
+            raise RuntimeError("Redwood rechazó el usuario o la contraseña del sFTP (revisa SFTP_USUARIO y SFTP_PASSWORD).")
+        except Exception as e:
+            self.t.close()
+            raise RuntimeError("Falló el inicio de sesión en el sFTP: %s" % e)
         self.s = paramiko.SFTPClient.from_transport(self.t)
         self.s.get_channel().settimeout(60)
 
@@ -474,6 +494,23 @@ def check_sftp():
     outbound, _ = folders(cfg)
     nuevas = 0
     avisos = []
+    STATE["revisando"] = True
+    try:
+        nuevas, avisos = _check_sftp_inner(cfg, outbound)
+    finally:
+        STATE["revisando"] = False
+    STATE["ultima_revision"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    STATE["ultimo_error"] = None
+    modo = "" if cfg["modo"] == "produccion" else " [%s]" % cfg["modo"].upper()
+    for subject, body in avisos:
+        send_email(subject + modo, body)
+    check_alerts(cfg)
+    return nuevas
+
+
+def _check_sftp_inner(cfg, outbound):
+    nuevas = 0
+    avisos = []
     with LOCK:
         sftp = open_sftp(cfg)
         try:
@@ -501,13 +538,7 @@ def check_sftp():
             upload_pending(cfg, sftp)
         finally:
             sftp.close()
-    STATE["ultima_revision"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    STATE["ultimo_error"] = None
-    modo = "" if cfg["modo"] == "produccion" else " [%s]" % cfg["modo"].upper()
-    for subject, body in avisos:
-        send_email(subject + modo, body)
-    check_alerts(cfg)
-    return nuevas
+    return nuevas, avisos
 
 
 def handle_204(cfg, name, raw, info):
@@ -551,18 +582,23 @@ def check_alerts(cfg):
 
 
 def poller():
+    """Revisor de fondo: el ÚNICO que se conecta con Redwood.
+    Trabaja cada X minutos, o de inmediato cuando alguien presiona un botón."""
     while True:
         cfg = load_config()
         try:
-            check_sftp()
+            n = check_sftp()
+            print("Revisión sFTP OK (%s): %d nueva(s)" % (cfg["modo"], n), flush=True)
         except Exception as e:
             STATE["ultimo_error"] = "%s: %s" % (datetime.now().strftime("%H:%M"), e)
+            print("ERROR al revisar sFTP (%s): %r" % (cfg["modo"], e), flush=True)   # aparece en los Logs de Render
             log("ERROR al revisar sFTP: %s" % e)
             if time.time() - STATE["ultimo_correo_error"] > 3600:   # máximo un correo de error por hora
                 STATE["ultimo_correo_error"] = time.time()
                 send_email("⚠️ Centro EDI: no se puede conectar con Redwood",
                            "Error: %s\n\nLa página seguirá intentando sola." % e)
-        time.sleep(max(1, int(cfg.get("minutos_revision", 5))) * 60)
+        WAKE.wait(timeout=max(1, int(cfg.get("minutos_revision", 5))) * 60)
+        WAKE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -750,25 +786,18 @@ def inicio():
 @app.route("/revisar", methods=["POST"])
 @login_required
 def revisar():
-    try:
-        n = check_sftp()
-        flash("Revisión lista: %d carga(s) nueva(s)." % n, "ok")
-    except Exception as e:
-        STATE["ultimo_error"] = str(e)
-        flash("Error al revisar el sFTP: %s" % e, "error")
+    WAKE.set()
+    flash("⏳ Revisando Redwood en segundo plano. La página se actualiza sola; si hay un error aparecerá aquí arriba.", "ok")
     return redirect(url_for("inicio"))
 
 
 def try_upload(cfg):
-    try:
-        with LOCK:
-            n = upload_pending(cfg)
-        if n and cfg["modo"] == "simulacion":
-            flash("Listo (SIMULACIÓN: %d archivo/s guardado/s, no se envió nada a Redwood)." % n, "ok")
-        elif n:
-            flash("Enviado a Redwood (%d archivo/s)." % n, "ok")
-    except Exception as e:
-        flash("Guardado, pero NO se pudo subir ahora (%s). Se reintentará solo." % e, "error")
+    """Ya NO sube desde aquí: deja el archivo listo y despierta al revisor de fondo."""
+    WAKE.set()
+    if cfg["modo"] == "simulacion":
+        flash("Listo (SIMULACIÓN: no se envía nada a Redwood).", "ok")
+    else:
+        flash("Guardado ✔. Se está enviando a Redwood en segundo plano (en el historial cambia de 'pendiente' a la hora de subida).", "ok")
 
 
 @app.route("/carga/<int:cid>/responder", methods=["POST"])
@@ -780,7 +809,7 @@ def responder(cid):
     remolque = request.form.get("remolque", "").strip()
     camion = request.form.get("camion", "").strip()
     motivo = request.form.get("motivo", "").strip()
-    with LOCK:
+    with QLOCK:
         with db() as con:
             r = con.execute("SELECT * FROM cargas WHERE id=?", (cid,)).fetchone()
             if not r or r["estado"] != "nueva":
@@ -857,7 +886,7 @@ def estatus(cid):
         flash("Escribe ciudad y estado.", "error")
         return redirect(url_for("carga", cid=cid))
     _, kind, stop_kind, _ = [x for x in edi.REQUIRED_214 if x[0] == code][0]
-    with LOCK:
+    with QLOCK:
         with db() as con:
             r = con.execute("SELECT * FROM cargas WHERE id=?", (cid,)).fetchone()
             if r["estado"] not in ("aceptada", "entregada"):
@@ -1085,6 +1114,7 @@ INICIO_HTML = LAYOUT_TOP.replace("{% block head %}{% endblock %}",
   {% if not correo %}<span class="badge b-gray">Avisos por correo sin configurar</span>{% endif %}
   <div class="muted" style="margin-top:6px">Última revisión del sFTP: {{ state.ultima_revision or 'todavía no' }} · se revisa cada {{ cfg.minutos_revision }} min · la página se actualiza sola cada minuto</div>
   {% if sin_disco %}<div class="flash error" style="margin-top:8px">⚠️ <b>Falta el disco permanente.</b> Agrega un volumen en /data y la variable DATA_DIR=/data, o los datos se BORRARÁN al actualizar.</div>{% endif %}
+  {% if state.revisando %}<div class="flash ok" style="margin-top:8px">⏳ Conectando con Redwood en este momento...</div>{% endif %}
   {% if state.ultimo_error %}<div class="flash error" style="margin-top:8px">⚠️ Error de conexión: {{ state.ultimo_error }}</div>{% endif %}
   {% if pend %}<div class="flash error" style="margin-top:8px">⚠️ {{ pend }} archivo(s) esperando subirse a Redwood. Se reintenta solo.</div>{% endif %}
  </div>
