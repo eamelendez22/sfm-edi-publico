@@ -105,9 +105,20 @@ CODE_ORDER = ["AA", "AB", "X3", "AF", "X6", "AG", "X2", "X1", "D1"]
 # ---------------------------------------------------------------------------
 # BASE DE DATOS
 # ---------------------------------------------------------------------------
+class _Conexion(sqlite3.Connection):
+    """Conexión que al salir del bloque "with" guarda (o deshace) Y SE CIERRA.
+    Así ninguna conexión se queda abierta trabando la base de datos."""
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=15)
+    con = sqlite3.connect(DB_PATH, timeout=30, factory=_Conexion)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=30000")   # espera hasta 30 s si otro está escribiendo
     return con
 
 
@@ -118,6 +129,10 @@ def add_column(con, table, column, decl):
 
 
 def init_db():
+    # Modo WAL: permite leer y escribir al mismo tiempo sin "database is locked"
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.close()
     with db() as con:
         con.executescript("""
         CREATE TABLE IF NOT EXISTS archivos_vistos (nombre TEXT PRIMARY KEY, visto TEXT);
@@ -159,8 +174,11 @@ def log(texto, con=None):
     if con is not None:
         con.execute("INSERT INTO bitacora (fecha, texto) VALUES (?, ?)", row)
         return
-    with db() as c:
-        c.execute("INSERT INTO bitacora (fecha, texto) VALUES (?, ?)", row)
+    try:
+        with db() as c:
+            c.execute("INSERT INTO bitacora (fecha, texto) VALUES (?, ?)", row)
+    except Exception as e:      # la bitácora nunca debe tapar el error importante
+        print("No se pudo escribir en bitácora (%s): %s" % (e, texto), flush=True)
 
 
 # ---------------------------------------------------------------------------
