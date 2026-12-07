@@ -24,6 +24,8 @@ import json
 import os
 import secrets
 import smtplib
+import socket
+import ssl
 import sqlite3
 import threading
 import time
@@ -103,9 +105,20 @@ CODE_ORDER = ["AA", "AB", "X3", "AF", "X6", "AG", "X2", "X1", "D1"]
 # ---------------------------------------------------------------------------
 # BASE DE DATOS
 # ---------------------------------------------------------------------------
+class _Conexion(sqlite3.Connection):
+    """Conexión que al salir del bloque "with" guarda (o deshace) Y SE CIERRA.
+    Así ninguna conexión se queda abierta trabando la base de datos."""
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=15)
+    con = sqlite3.connect(DB_PATH, timeout=30, factory=_Conexion)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=30000")   # espera hasta 30 s si otro está escribiendo
     return con
 
 
@@ -116,6 +129,13 @@ def add_column(con, table, column, decl):
 
 
 def init_db():
+    # Modo WAL: permite leer y escribir al mismo tiempo sin "database is locked"
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=30)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.close()
+    except sqlite3.Error as e:   # si no se puede, seguimos (no debe impedir que arranque)
+        print("Aviso: no se pudo activar WAL: %s" % e, flush=True)
     with db() as con:
         con.executescript("""
         CREATE TABLE IF NOT EXISTS archivos_vistos (nombre TEXT PRIMARY KEY, visto TEXT);
@@ -157,8 +177,11 @@ def log(texto, con=None):
     if con is not None:
         con.execute("INSERT INTO bitacora (fecha, texto) VALUES (?, ?)", row)
         return
-    with db() as c:
-        c.execute("INSERT INTO bitacora (fecha, texto) VALUES (?, ?)", row)
+    try:
+        with db() as c:
+            c.execute("INSERT INTO bitacora (fecha, texto) VALUES (?, ?)", row)
+    except Exception as e:      # la bitácora nunca debe tapar el error importante
+        print("No se pudo escribir en bitácora (%s): %s" % (e, texto), flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +241,51 @@ def recipients():
             "SELECT email FROM usuarios WHERE activo=1 AND avisos=1 AND email<>''")]
 
 
+def smtp_send(cfg, msg):
+    """Manda por SMTP. Puerto 465 = conexión segura directa (SSL); 587 = STARTTLS."""
+    host, port = cfg["smtp_servidor"], int(cfg["smtp_puerto"])
+    ctx = ssl.create_default_context()
+    paso = "conectar a %s:%d" % (host, port)
+    try:
+        if port == 465:
+            s = smtplib.SMTP_SSL(host, port, timeout=20, context=ctx)
+        else:
+            s = smtplib.SMTP(host, port, timeout=20)
+        with s:
+            if port != 465:
+                paso = "iniciar cifrado (STARTTLS)"
+                s.ehlo()
+                s.starttls(context=ctx)
+                s.ehlo()
+            paso = "iniciar sesión en Gmail"
+            s.login(cfg["smtp_usuario"], cfg["smtp_password"])
+            paso = "enviar el mensaje"
+            s.send_message(msg)
+    except smtplib.SMTPAuthenticationError:
+        raise RuntimeError("Gmail rechazó el usuario o la contraseña de aplicación (paso: %s)" % paso)
+    except Exception as e:
+        raise RuntimeError("Falló al %s: %s" % (paso, e))
+
+
+def smtp_diagnostico(cfg):
+    """Prueba si la red deja salir a los puertos de correo."""
+    host = cfg["smtp_servidor"]
+    out = []
+    for port in (587, 465):
+        try:
+            with socket.create_connection((host, port), timeout=8) as sock:
+                if port == 465:
+                    with ssl.create_default_context().wrap_socket(sock, server_hostname=host) as ss:
+                        banner = ss.recv(100)
+                else:
+                    banner = sock.recv(100)
+            ok = banner.startswith(b"220")
+            out.append("puerto %d: %s" % (port, "ABIERTO ✅" if ok else "responde raro (%r)" % banner[:30]))
+        except Exception as e:
+            out.append("puerto %d: BLOQUEADO ❌ (%s)" % (port, type(e).__name__))
+    return " · ".join(out)
+
+
 def send_email(subject, body, to=None, wait=False):
     """Manda un correo. Por defecto en segundo plano para no trabar la página."""
     cfg = load_config()
@@ -238,10 +306,7 @@ def send_email(subject, body, to=None, wait=False):
             msg["From"] = cfg["smtp_remitente"] or cfg["smtp_usuario"]
             msg["To"] = ", ".join(to)
             msg.set_content(text)
-            with smtplib.SMTP(cfg["smtp_servidor"], int(cfg["smtp_puerto"]), timeout=20) as s:
-                s.starttls()
-                s.login(cfg["smtp_usuario"], cfg["smtp_password"])
-                s.send_message(msg)
+            smtp_send(cfg, msg)
             log("Correo enviado a %s: %s" % (", ".join(to), subject))
         except Exception as e:
             log("ERROR al mandar correo (%s): %s" % (subject, e))
@@ -308,10 +373,14 @@ class RealSFTP:
                                  ("sftp_password", "SFTP_PASSWORD")) if not cfg[k]]
         if faltan:
             raise RuntimeError("Faltan variables del sFTP: %s" % ", ".join(faltan))
-        self.t = paramiko.Transport((cfg["sftp_host"], int(cfg["sftp_port"])))
+        # Tiempo límite: si Redwood no responde, nos rendimos en vez de quedarnos trabados
+        sock = socket.create_connection((cfg["sftp_host"], int(cfg["sftp_port"])), timeout=30)
+        self.t = paramiko.Transport(sock)
         self.t.banner_timeout = 30
+        self.t.auth_timeout = 30
         self.t.connect(username=cfg["sftp_usuario"], password=cfg["sftp_password"])
         self.s = paramiko.SFTPClient.from_transport(self.t)
+        self.s.get_channel().settimeout(60)
 
     def listdir(self, path):
         return sorted(self.s.listdir(path))
@@ -321,11 +390,15 @@ class RealSFTP:
             return f.read().decode("utf-8", errors="replace")
 
     def put(self, local, remote):
-        self.s.put(local, remote)
+        # confirm=False: no revisamos que el archivo siga ahí, porque Redwood
+        # puede recogerlo al instante (y eso NO es un error)
+        self.s.put(local, remote, confirm=False)
 
     def close(self):
-        self.s.close()
-        self.t.close()
+        try:
+            self.s.close()
+        finally:
+            self.t.close()
 
 
 def open_sftp(cfg):
@@ -913,6 +986,8 @@ def ajustes():
                     flash("Correo de prueba enviado a %s." % to[0], "ok")
                 except Exception as e:
                     flash("No se pudo mandar el correo: %s" % e, "error")
+                    if not cfg.get("brevo_api_key"):
+                        flash("Diagnóstico de red hacia %s → %s" % (cfg["smtp_servidor"], smtp_diagnostico(cfg)), "error")
             return redirect(url_for("ajustes"))
         modo = f.get("modo")
         if modo == "produccion" and cfg["modo"] != "produccion" and f.get("confirmar") != "PRODUCCION":
