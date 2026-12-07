@@ -1,0 +1,37 @@
+# Plano para Render (Blueprint). Render lee este archivo y crea el servicio solo.
+# Este repositorio es PÚBLICO: aquí NO van contraseñas ni datos privados.
+services:
+  - type: web
+    name: sfm-centro-edi
+    runtime: python
+    plan: starter            # el plan gratis se duerme y no permite disco
+    region: oregon
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    disk:
+      name: datos
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: DATA_DIR
+        value: /var/data
+      - key: TZ
+        value: America/Denver
+      - key: SECRET_KEY
+        generateValue: true
+      - key: CODIGO_INSTALACION
+        sync: false
+      - key: SFTP_HOST
+        sync: false
+      - key: SFTP_USUARIO
+        sync: false
+      - key: SFTP_PASSWORD
+        sync: false
+      - key: SMTP_USUARIO
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: APP_URL
+        sync: false
