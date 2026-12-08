@@ -154,7 +154,11 @@ def revisar_disco():
     return info
 
 
-INSTANCIA = "%s/pid%d" % (socket.gethostname(), os.getpid())
+def _instancia():
+    return "%s/pid%d" % (socket.gethostname(), os.getpid())
+
+
+INSTANCIA = _instancia()
 LATIDO = os.path.join(DATA_DIR, "instancia_activa.json")
 
 
@@ -165,7 +169,7 @@ def revisar_instancias():
         with open(LATIDO) as f:
             otra = json.load(f)
         edad = time.time() - otra.get("t", 0)
-        if otra.get("instancia") != INSTANCIA and edad < 180:
+        if otra.get("instancia", "").split("/")[0] != socket.gethostname() and edad < 180:
             print("⚠️ ATENCIÓN: otra copia (%s) estaba activa hace %d s usando el mismo disco." %
                   (otra.get("instancia"), edad), flush=True)
     except (OSError, ValueError):
@@ -176,7 +180,7 @@ def revisar_instancias():
 def latido():
     try:
         with open(LATIDO, "w") as f:
-            json.dump({"instancia": INSTANCIA, "t": time.time()}, f)
+            json.dump({"instancia": _instancia(), "t": time.time()}, f)
     except OSError:
         pass
 
@@ -705,7 +709,7 @@ def poller():
         try:
             with open(LATIDO) as f:
                 otra = json.load(f).get("instancia")
-            if otra and otra != INSTANCIA:
+            if otra and otra.split("/")[0] != socket.gethostname():
                 print("⚠️ ATENCIÓN: otra copia del programa (%s) está usando el mismo disco." % otra, flush=True)
         except (OSError, ValueError):
             pass
@@ -762,6 +766,22 @@ app = Flask(__name__)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
                   SESSION_COOKIE_SECURE=EN_NUBE,
                   PERMANENT_SESSION_LIFETIME=60 * 60 * 12)
+
+
+_REVISOR = {"pid": None}
+_REVISOR_LOCK = threading.Lock()
+
+
+@app.before_request
+def arrancar_revisor():
+    """Arranca el revisor de fondo UNA vez, en el mismo proceso que atiende las páginas."""
+    if os.environ.get("NO_POLLER") or _REVISOR["pid"] == os.getpid():
+        return
+    with _REVISOR_LOCK:
+        if _REVISOR["pid"] != os.getpid():
+            _REVISOR["pid"] = os.getpid()
+            threading.Thread(target=poller, daemon=True).start()
+            print("Revisor de fondo iniciado en el proceso %d (el que atiende las páginas)" % os.getpid(), flush=True)
 
 
 @app.before_request
@@ -1418,8 +1438,10 @@ AJUSTES_HTML = LAYOUT_TOP + """<h2>Ajustes</h2>
 init_db()
 app.secret_key = get_secret_key()
 seed_simulation()
-if not os.environ.get("NO_POLLER"):
-    threading.Thread(target=poller, daemon=True).start()
+# OJO: el revisor de fondo NO se arranca aquí. Algunas plataformas (como Render) cargan este
+# archivo en el proceso principal de gunicorn y luego crean OTRO proceso para atender páginas.
+# Si arrancáramos aquí, habría dos programas peleándose por la base de datos.
+# Se arranca en la primera visita, dentro del proceso que atiende las páginas (ver arrancar_revisor).
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
