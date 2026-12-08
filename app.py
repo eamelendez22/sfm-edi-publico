@@ -130,14 +130,42 @@ def add_column(con, table, column, decl):
         con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
 
 
+DISCO = {}
+
+
+def revisar_disco():
+    """Prueba si el disco de datos se puede escribir y cuánto espacio libre tiene."""
+    info = {"escribible": False, "libre_mb": None, "error": ""}
+    try:
+        st = os.statvfs(DATA_DIR)
+        info["libre_mb"] = int(st.f_bavail * st.f_frsize / 1024 / 1024)
+    except Exception:
+        pass
+    prueba = os.path.join(DATA_DIR, ".prueba_escritura")
+    try:
+        with open(prueba, "w") as f:
+            f.write("ok")
+            f.flush()
+            os.fsync(f.fileno())
+        os.remove(prueba)
+        info["escribible"] = True
+    except Exception as e:
+        info["error"] = str(e)
+    return info
+
+
 def init_db():
-    # Modo WAL: permite leer y escribir al mismo tiempo sin "database is locked"
+    # Modo normal de SQLite (DELETE). El modo WAL dio "disk I/O error" en el disco de Render.
+    # Si la base quedó en WAL, aquí se regresa a normal (y se borran los archivos -wal / -shm).
     try:
         con = sqlite3.connect(DB_PATH, timeout=30)
-        con.execute("PRAGMA journal_mode=WAL")
+        modo = con.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
         con.close()
+        print("Base de datos en modo: %s" % modo, flush=True)
     except sqlite3.Error as e:   # si no se puede, seguimos (no debe impedir que arranque)
-        print("Aviso: no se pudo activar WAL: %s" % e, flush=True)
+        print("Aviso: no se pudo ajustar el modo de la base: %s" % e, flush=True)
+    DISCO.update(revisar_disco())
+    print("Disco de datos (%s): %s" % (DATA_DIR, DISCO), flush=True)
     with db() as con:
         con.executescript("""
         CREATE TABLE IF NOT EXISTS archivos_vistos (nombre TEXT PRIMARY KEY, visto TEXT);
@@ -1036,7 +1064,7 @@ def ajustes():
         flash("Ajustes guardados.", "ok")
         return redirect(url_for("ajustes"))
     return render(AJUSTES_HTML, cfg=cfg, correo=email_ready(cfg), sftp_pw=bool(cfg["sftp_password"]),
-                  dest=recipients(), data_dir=DATA_DIR)
+                  dest=recipients(), data_dir=DATA_DIR, disco=revisar_disco())
 
 
 # ---------------------------------------------------------------------------
@@ -1277,6 +1305,8 @@ AJUSTES_HTML = LAYOUT_TOP + """<h2>Ajustes</h2>
 
 <h2>Estado de la conexión</h2>
 <div class="card">
+ <p>Disco de datos: {% if disco.escribible %}<span class="badge b-ok">escribible ✓</span>{% else %}<span class="badge b-red">NO se puede escribir</span> {{ disco.error }}{% endif %}
+  <span class="muted">· {{ disco.libre_mb }} MB libres · {{ data_dir }}</span></p>
  <p>Contraseña del sFTP: {% if sftp_pw %}<span class="badge b-ok">configurada</span>{% else %}<span class="badge b-red">falta</span> (variable SFTP_PASSWORD){% endif %}</p>
  <p>Correo de avisos: {% if correo %}<span class="badge b-ok">configurado ({{ cfg.smtp_remitente or cfg.smtp_usuario }})</span>{% else %}<span class="badge b-red">falta</span> (variables BREVO_API_KEY y SMTP_REMITENTE){% endif %}</p>
  <p class="muted">Reciben avisos: {{ dest|join(', ') if dest else 'nadie todavía (activa "avisos" y pon correo en Usuarios)' }}</p>
