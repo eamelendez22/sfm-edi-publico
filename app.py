@@ -154,6 +154,88 @@ def revisar_disco():
     return info
 
 
+INSTANCIA = "%s/pid%d" % (socket.gethostname(), os.getpid())
+LATIDO = os.path.join(DATA_DIR, "instancia_activa.json")
+
+
+def revisar_instancias():
+    """Detecta si OTRA copia del programa está usando el mismo disco (causa de 'database is locked')."""
+    print("Esta copia del programa: %s" % INSTANCIA, flush=True)
+    try:
+        with open(LATIDO) as f:
+            otra = json.load(f)
+        edad = time.time() - otra.get("t", 0)
+        if otra.get("instancia") != INSTANCIA and edad < 180:
+            print("⚠️ ATENCIÓN: otra copia (%s) estaba activa hace %d s usando el mismo disco." %
+                  (otra.get("instancia"), edad), flush=True)
+    except (OSError, ValueError):
+        pass
+    latido()
+
+
+def latido():
+    try:
+        with open(LATIDO, "w") as f:
+            json.dump({"instancia": INSTANCIA, "t": time.time()}, f)
+    except OSError:
+        pass
+
+
+def probar_base():
+    """Intenta escribir de verdad en la base (y deshacerlo). Regresa "OK" o el error."""
+    if not os.path.exists(DB_PATH):
+        return "OK"
+    try:
+        con = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            ok = con.execute("PRAGMA quick_check").fetchone()[0]
+            if ok != "ok":
+                return "base dañada: %s" % ok
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("CREATE TABLE IF NOT EXISTS _prueba_escritura (x)")
+            con.execute("INSERT INTO _prueba_escritura VALUES (1)")
+            con.rollback()
+        finally:
+            con.close()
+        return "OK"
+    except sqlite3.Error as e:
+        return "%s: %s" % (type(e).__name__, e)
+
+
+def reparar_base(motivo):
+    """Pasa todo lo que se pueda leer a una base NUEVA y guarda la vieja como respaldo."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    nueva = DB_PATH + ".nueva"
+    for f in (nueva, nueva + "-journal"):
+        if os.path.exists(f):
+            os.remove(f)
+    print("REPARANDO base de datos (%s)..." % motivo, flush=True)
+    vieja = sqlite3.connect(DB_PATH, timeout=30)
+    vieja.row_factory = sqlite3.Row
+    dst = sqlite3.connect(nueva)
+    copiadas = {}
+    tablas = vieja.execute("SELECT name, sql FROM sqlite_master WHERE type='table' "
+                           "AND name NOT LIKE 'sqlite_%' AND name<>'_prueba_escritura'").fetchall()
+    for t in tablas:
+        dst.execute(t["sql"])
+        n = 0
+        try:
+            for row in vieja.execute('SELECT * FROM "%s"' % t["name"]):
+                dst.execute('INSERT INTO "%s" VALUES (%s)' % (t["name"], ",".join("?" * len(row))), tuple(row))
+                n += 1
+        except sqlite3.Error as e:
+            print("  tabla %s: se rescataron %d filas (error: %s)" % (t["name"], n, e), flush=True)
+        copiadas[t["name"]] = n
+    dst.commit()
+    dst.close()
+    vieja.close()
+    for ext in ("", "-wal", "-shm", "-journal"):
+        if os.path.exists(DB_PATH + ext):
+            os.replace(DB_PATH + ext, "%s.respaldo-%s%s" % (DB_PATH, stamp, ext))
+    os.replace(nueva, DB_PATH)
+    print("Base reparada. Filas rescatadas: %s. Respaldo: edi.db.respaldo-%s" % (copiadas, stamp), flush=True)
+
+
 def init_db():
     # Modo normal de SQLite (DELETE). El modo WAL dio "disk I/O error" en el disco de Render.
     # Si la base quedó en WAL, aquí se regresa a normal (y se borran los archivos -wal / -shm).
@@ -166,6 +248,12 @@ def init_db():
         print("Aviso: no se pudo ajustar el modo de la base: %s" % e, flush=True)
     DISCO.update(revisar_disco())
     print("Disco de datos (%s): %s" % (DATA_DIR, DISCO), flush=True)
+    revisar_instancias()
+    estado = probar_base()
+    print("Prueba de escritura en la base: %s" % estado, flush=True)
+    if estado != "OK":
+        reparar_base(estado)
+        print("Prueba de escritura después de reparar: %s" % probar_base(), flush=True)
     with db() as con:
         con.executescript("""
         CREATE TABLE IF NOT EXISTS archivos_vistos (nombre TEXT PRIMARY KEY, visto TEXT);
@@ -614,6 +702,14 @@ def poller():
     Trabaja cada X minutos, o de inmediato cuando alguien presiona un botón."""
     while True:
         cfg = load_config()
+        try:
+            with open(LATIDO) as f:
+                otra = json.load(f).get("instancia")
+            if otra and otra != INSTANCIA:
+                print("⚠️ ATENCIÓN: otra copia del programa (%s) está usando el mismo disco." % otra, flush=True)
+        except (OSError, ValueError):
+            pass
+        latido()
         try:
             n = check_sftp()
             print("Revisión sFTP OK (%s): %d nueva(s)" % (cfg["modo"], n), flush=True)
