@@ -66,6 +66,8 @@ DEFAULTS = {
     "modo": "simulacion",            # simulacion | prueba | produccion
     "minutos_revision": "5",
     "minutos_alerta_990": "30",
+    "link_gps_214": "no",
+    "auto_aceptar": "no",            # "si" = aceptar automáticamente cada carga nueva (990 = A)            # "no" = solo guardar el link · "K1" = mandarlo dentro del 214
     # Conexión (normalmente no cambian)
     "sftp_host": "",                 # va en la variable SFTP_HOST (no en el código público)
     "sftp_port": "22",
@@ -81,7 +83,7 @@ DEFAULTS = {
     "app_url": "",
     "codigo_instalacion": "",        # código secreto para crear el PRIMER administrador
 }
-EDITABLES = ("modo", "minutos_revision", "minutos_alerta_990")
+EDITABLES = ("modo", "minutos_revision", "minutos_alerta_990", "link_gps_214", "auto_aceptar")
 
 LOCK = threading.Lock()          # solo el revisor de fondo habla con Redwood
 QLOCK = threading.Lock()         # para preparar archivos (rápido, nunca usa la red)
@@ -280,6 +282,7 @@ def init_db():
         # Columnas nuevas (por si la base de datos es de una versión anterior)
         add_column(con, "cargas", "camion", "TEXT")
         add_column(con, "cargas", "alerta_enviada", "INTEGER DEFAULT 0")
+        add_column(con, "eventos", "link", "TEXT")
 
 
 def get_secret_key():
@@ -317,6 +320,10 @@ def load_config():
     for k in DEFAULTS:
         if os.environ.get(k.upper()):
             cfg[k] = os.environ[k.upper()]
+    # Limpia espacios pegados por accidente (Google muestra la contraseña de aplicación con espacios)
+    for k in ("smtp_usuario", "smtp_remitente", "sftp_usuario", "sftp_host", "smtp_servidor", "smtp_puerto"):
+        cfg[k] = str(cfg.get(k, "")).strip()
+    cfg["smtp_password"] = str(cfg.get("smtp_password", "")).replace(" ", "").strip()
     try:
         with db() as con:
             for r in con.execute("SELECT clave, valor FROM ajustes"):
@@ -662,10 +669,13 @@ def _check_sftp_inner(cfg, outbound):
 
 
 def handle_204(cfg, name, raw, info):
-    """Guarda la carga, pone el 997 en la fila de envío y regresa el aviso por correo."""
+    """Guarda la carga, pone el 997 en la fila de envío y regresa el aviso por correo.
+    Si "auto_aceptar" está encendido, también manda el 990 de ACEPTACIÓN sin esperar a nadie."""
     carga = info.get("shipment_id", "")
     purpose = info.get("purpose", "00")
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    auto = cfg.get("auto_aceptar") == "si"
+    aceptar_990 = False
     with db() as con:
         prev = con.execute("SELECT * FROM cargas WHERE carga=? ORDER BY id DESC LIMIT 1", (carga,)).fetchone()
         if purpose == "01" and prev:
@@ -674,17 +684,43 @@ def handle_204(cfg, name, raw, info):
             log("Carga %s CANCELADA por Redwood" % carga, con)
             aviso = ("❌ Redwood CANCELÓ la carga %s" % carga, describe_load(info))
         elif purpose == "04" and prev:
-            con.execute("UPDATE cargas SET raw=?, archivo=?, proposito='04', estado='nueva', alerta_enviada=0, "
-                        "motivo='Redwood mandó CAMBIOS: revisar y responder otra vez' WHERE id=?",
-                        (raw, name, prev["id"]))
-            log("Carga %s con CAMBIOS (B2A 04)" % carga, con)
-            aviso = ("✏️ Redwood CAMBIÓ la carga %s - hay que responder otra vez" % carga, describe_load(info))
+            if auto:
+                # Se re-acepta solo; se conservan viaje/caja/camión y el historial de estatus
+                con.execute("UPDATE cargas SET raw=?, archivo=?, proposito='04', estado='aceptada', alerta_enviada=0, "
+                            "respondio='Automático', respondida=?, "
+                            "motivo='Redwood mandó CAMBIOS (aceptados automáticamente): revisar fechas y paradas' "
+                            "WHERE id=?", (raw, name, now, prev["id"]))
+                log("Carga %s con CAMBIOS (B2A 04) - ACEPTADA AUTOMÁTICAMENTE" % carga, con)
+                aviso = ("✏️ Redwood CAMBIÓ la carga %s (se aceptó sola) - revisa los cambios" % carga,
+                         describe_load(info))
+                aceptar_990 = True
+            else:
+                con.execute("UPDATE cargas SET raw=?, archivo=?, proposito='04', estado='nueva', alerta_enviada=0, "
+                            "motivo='Redwood mandó CAMBIOS: revisar y responder otra vez' WHERE id=?",
+                            (raw, name, prev["id"]))
+                log("Carga %s con CAMBIOS (B2A 04)" % carga, con)
+                aviso = ("✏️ Redwood CAMBIÓ la carga %s - hay que responder otra vez" % carga, describe_load(info))
+        elif purpose == "01":
+            log("Cancelación de una carga que no teníamos: %s (no se hace nada)" % carga, con)
+            aviso = ("❌ Redwood mandó cancelación de %s (no estaba registrada)" % carga, describe_load(info))
         else:
-            con.execute("INSERT INTO cargas (carga, archivo, raw, recibida, modo, estado, proposito) "
-                        "VALUES (?,?,?,?,?,?,?)", (carga, name, raw, now, cfg["modo"], "nueva", purpose))
-            log("Carga nueva recibida: %s (%s)" % (carga, name), con)
-            aviso = ("🟠 Carga NUEVA de Redwood: %s - aceptar o rechazar" % carga, describe_load(info))
+            if auto:
+                con.execute("INSERT INTO cargas (carga, archivo, raw, recibida, modo, estado, proposito, respondio, respondida) "
+                            "VALUES (?,?,?,?,?,?,?,?,?)",
+                            (carga, name, raw, now, cfg["modo"], "aceptada", purpose, "Automático", now))
+                log("Carga nueva %s ACEPTADA AUTOMÁTICAMENTE (%s)" % (carga, name), con)
+                aviso = ("✅ Carga NUEVA %s aceptada automáticamente - asignar camión y caja" % carga,
+                         describe_load(info))
+                aceptar_990 = True
+            else:
+                con.execute("INSERT INTO cargas (carga, archivo, raw, recibida, modo, estado, proposito) "
+                            "VALUES (?,?,?,?,?,?,?)", (carga, name, raw, now, cfg["modo"], "nueva", purpose))
+                log("Carga nueva recibida: %s (%s)" % (carga, name), con)
+                aviso = ("🟠 Carga NUEVA de Redwood: %s - aceptar o rechazar" % carga, describe_load(info))
     queue_file(unique_name("997", info), edi.make_997(info))
+    if aceptar_990:
+        pro = (prev["pro"] if (prev is not None and purpose == "04" and prev["pro"]) else None)
+        queue_file(unique_name("990", info), edi.make_990(info, accept=True, pro=pro))
     return aviso
 
 
@@ -991,6 +1027,7 @@ def carga(cid):
         botones.append({"code": c, "desc": desc, "hecho": c in hechos,
                         "city": p.get("city", ""), "state": p.get("state", ""), "country": p.get("country", "US")})
     return render(CARGA_HTML, r=r, info=info, eventos=eventos, botones=botones,
+                  link_214=load_config().get("link_gps_214") == "K1",
                   ahora=datetime.now().strftime("%Y-%m-%dT%H:%M"), fmt_g62=fmt_g62, CODE_ES=CODE_ES)
 
 
@@ -1029,6 +1066,14 @@ def estatus(cid):
     if not city or not state:
         flash("Escribe ciudad y estado.", "error")
         return redirect(url_for("carga", cid=cid))
+    link = request.form.get("link", "").strip() if code == "X6" else ""
+    if link and not link.lower().startswith(("http://", "https://")):
+        flash("El link de GPS debe empezar con http:// o https://", "error")
+        return redirect(url_for("carga", cid=cid))
+    if len(link) > 600:
+        flash("El link de GPS es demasiado largo (máximo 600 caracteres).", "error")
+        return redirect(url_for("carga", cid=cid))
+    link_en_214 = link if (link and cfg.get("link_gps_214") == "K1") else None
     _, kind, stop_kind, _ = [x for x in edi.REQUIRED_214 if x[0] == code][0]
     with QLOCK:
         with db() as con:
@@ -1038,10 +1083,11 @@ def estatus(cid):
                 return redirect(url_for("carga", cid=cid))
             info = info_of(r)
             name = unique_name("214", info)
-            queue_file(name, edi.make_214(info, code, kind, stop_kind, when, city=city, state=state, country=country))
-            con.execute("INSERT INTO eventos (carga_id, codigo, fecha, ciudad, estado, pais, usuario, archivo) "
-                        "VALUES (?,?,?,?,?,?,?,?)", (cid, code, when.strftime("%Y-%m-%d %H:%M"), city, state,
-                                                     country, g.user["nombre"], name))
+            queue_file(name, edi.make_214(info, code, kind, stop_kind, when, city=city, state=state, country=country,
+                                          link_k1=link_en_214))
+            con.execute("INSERT INTO eventos (carga_id, codigo, fecha, ciudad, estado, pais, usuario, archivo, link) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)", (cid, code, when.strftime("%Y-%m-%d %H:%M"), city, state,
+                                                       country, g.user["nombre"], name, link))
             if code == "D1":
                 con.execute("UPDATE cargas SET estado='entregada' WHERE id=?", (cid,))
             log("%s reportó %s en carga %s" % (g.user["nombre"], code, r["carga"]), con)
@@ -1169,7 +1215,9 @@ def ajustes():
         try:
             vals = {"modo": modo if modo in ("simulacion", "prueba", "produccion") else cfg["modo"],
                     "minutos_revision": str(max(1, int(f.get("minutos_revision", 5)))),
-                    "minutos_alerta_990": str(max(1, int(f.get("minutos_alerta_990", 30))))}
+                    "minutos_alerta_990": str(max(1, int(f.get("minutos_alerta_990", 30)))),
+                    "link_gps_214": "K1" if f.get("link_gps_214") == "K1" else "no",
+                    "auto_aceptar": "si" if f.get("auto_aceptar") == "si" else "no"}
         except ValueError:
             flash("Los minutos deben ser números.", "error")
             return redirect(url_for("ajustes"))
@@ -1256,6 +1304,7 @@ INICIO_HTML = LAYOUT_TOP.replace("{% block head %}{% endblock %}",
   {% elif cfg.modo == 'prueba' %}<span class="badge b-prueba">PRUEBA (Test)</span>
   {% else %}<span class="badge b-sim">SIMULACIÓN (práctica, no se envía nada a Redwood)</span>{% endif %}
   {% if not correo %}<span class="badge b-gray">Avisos por correo sin configurar</span>{% endif %}
+  {% if cfg.auto_aceptar == 'si' %}<span class="badge b-amb">✅ Aceptación automática ENCENDIDA</span>{% endif %}
   <div class="muted" style="margin-top:6px">Última revisión del sFTP: {{ state.ultima_revision or 'todavía no' }} · se revisa cada {{ cfg.minutos_revision }} min · la página se actualiza sola cada minuto</div>
   {% if sin_disco %}<div class="flash error" style="margin-top:8px">⚠️ <b>Falta el disco permanente.</b> Agrega un volumen en /data y la variable DATA_DIR=/data, o los datos se BORRARÁN al actualizar.</div>{% endif %}
   {% if state.revisando %}<div class="flash ok" style="margin-top:8px">⏳ Conectando con Redwood en este momento...</div>{% endif %}
@@ -1345,6 +1394,8 @@ CARGA_HTML = LAYOUT_TOP + """
  <form method="post" action="/carga/{{ r.id }}/estatus">
   <input type="hidden" name="codigo" value="{{ b.code }}">
   <input type="datetime-local" name="fecha" value="{{ ahora }}" required>
+  {% if b.code == 'X6' %}<input type="url" name="link" placeholder="🔗 Link GPS (Motive / MasterTrack) — opcional">
+  <div class="muted" style="width:100%">{% if link_214 %}El link SÍ se manda a Redwood dentro del 214.{% else %}El link se guarda aquí (todavía no se manda a Redwood).{% endif %}</div>{% endif %}
   <div class="tres"><input name="ciudad" placeholder="Ciudad" value="{{ b.city }}" required>
   <input name="estado" placeholder="Edo" value="{{ b.state }}" required style="max-width:70px">
   <input name="pais" placeholder="País" value="{{ b.country }}" style="max-width:70px"></div>
@@ -1356,7 +1407,7 @@ CARGA_HTML = LAYOUT_TOP + """
 
 <h2>Historial de estatus enviados</h2>
 {% if eventos %}<table><tr><th>Código</th><th>Fecha/hora</th><th>Lugar</th><th>Quién</th><th>Subido</th></tr>
-{% for e in eventos %}<tr><td><b>{{ e.codigo }}</b> {{ CODE_ES[e.codigo][0] }}</td><td>{{ e.fecha }}</td><td>{{ e.ciudad }}, {{ e.estado }} {{ e.pais }}</td>
+{% for e in eventos %}<tr><td><b>{{ e.codigo }}</b> {{ CODE_ES[e.codigo][0] }}{% if e.link %}<br><a href="{{ e.link }}" target="_blank" rel="noopener noreferrer">🔗 Ver GPS</a>{% endif %}</td><td>{{ e.fecha }}</td><td>{{ e.ciudad }}, {{ e.estado }} {{ e.pais }}</td>
 <td>{{ e.usuario }}</td><td>{% if e.enviado %}<span class="badge b-ok">{{ e.enviado }}</span>{% else %}<span class="badge b-red">pendiente</span>{% endif %}</td></tr>{% endfor %}</table>
 {% else %}<div class="card muted">Todavía no se ha enviado ningún estatus.</div>{% endif %}
 </main></body></html>"""
@@ -1416,6 +1467,17 @@ AJUSTES_HTML = LAYOUT_TOP + """<h2>Ajustes</h2>
  {% if cfg.modo != 'produccion' %}<label class="f"><span>Para pasar a PRODUCCIÓN escribe aquí: PRODUCCION</span><input name="confirmar" autocapitalize="characters"></label>{% endif %}
  <label class="f"><span>Revisar el sFTP cada (minutos)</span><input name="minutos_revision" value="{{ cfg.minutos_revision }}" size="5"></label>
  <label class="f"><span>Poner la carga en ROJO y avisar después de (minutos sin responder)</span><input name="minutos_alerta_990" value="{{ cfg.minutos_alerta_990 }}" size="5"></label>
+ <label class="f"><span>Aceptar cargas automáticamente</span>
+  <select name="auto_aceptar">
+   <option value="no" {{ 'selected' if cfg.auto_aceptar != 'si' }}>No — una persona acepta o rechaza cada carga</option>
+   <option value="si" {{ 'selected' if cfg.auto_aceptar == 'si' }}>Sí — aceptar TODAS las cargas de Redwood al llegar</option>
+  </select></label>
+ {% if cfg.auto_aceptar == 'si' %}<div class="flash error">Aceptación automática ENCENDIDA: cada carga que mande Redwood queda aceptada (compromiso de cubrirla). Si no se puede cubrir, hay que avisar a Redwood a mano.</div>{% endif %}
+ <label class="f"><span>Link GPS del X6 (Motive / MasterTrack)</span>
+  <select name="link_gps_214">
+   <option value="no" {{ 'selected' if cfg.link_gps_214 != 'K1' }}>Solo guardarlo en la página (no se manda a Redwood)</option>
+   <option value="K1" {{ 'selected' if cfg.link_gps_214 == 'K1' }}>Mandarlo dentro del 214 (segmentos K1) — solo si Redwood lo aprobó</option>
+  </select></label>
  <button class="azul">Guardar ajustes</button>
 </form>
 
