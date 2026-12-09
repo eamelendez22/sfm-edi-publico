@@ -1,16 +1,142 @@
+AVISO DE PROPIEDAD Y LICENCIA RESTRICTIVA
+PROPRIETARY NOTICE AND RESTRICTIVE LICENSE
+
 Copyright (c) 2026 Servicios de Fletes y Maniobras S. de R.L. de C.V.
-Todos los derechos reservados. / All rights reserved.
+TODOS LOS DERECHOS RESERVADOS. / ALL RIGHTS RESERVED.
 
+========================================================================
 ESPAÑOL
-Este software y su código fuente son propiedad de Servicios de Fletes y
-Maniobras S. de R.L. de C.V. Que el código sea visible públicamente NO
-otorga ningún permiso de uso. Queda prohibido copiar, modificar, distribuir,
-sublicenciar, vender o usar este software, total o parcialmente, sin
-autorización previa y por escrito del titular.
+========================================================================
 
+1. TITULARIDAD
+   Este software, su código fuente, documentación, estructura, diseño,
+   lógica de negocio, formatos, mapeos EDI, configuraciones, archivos de
+   ejemplo y cualquier información contenida en este repositorio (en
+   conjunto, el "Material") son propiedad exclusiva de Servicios de Fletes
+   y Maniobras S. de R.L. de C.V. (el "Titular").
+
+2. NINGUNA LICENCIA
+   Que el Material sea visible públicamente NO otorga licencia, permiso ni
+   derecho alguno, expreso o implícito. No existe licencia de código
+   abierto. Cualquier derecho no otorgado por escrito queda reservado.
+
+3. USOS ESTRICTAMENTE PROHIBIDOS
+   Sin autorización previa y por escrito del Titular, queda ESTRICTAMENTE
+   PROHIBIDO, total o parcialmente:
+   a) Copiar, descargar, reproducir, clonar o almacenar el Material.
+   b) Usar, ejecutar, instalar o desplegar el Material, con o sin fines
+      de lucro.
+   c) Modificar, adaptar, traducir o crear obras derivadas.
+   d) Distribuir, publicar, vender, sublicenciar, rentar o transferir.
+   e) Aplicar ingeniería inversa o extraer su lógica, formatos o mapeos.
+   f) Usar el Material, o cualquier parte de él, para entrenar, ajustar o
+      alimentar sistemas de inteligencia artificial o aprendizaje
+      automático.
+   g) Usar cualquier información de negocio, identificador o dato que
+      aparezca o haya aparecido en el Material o en su historial,
+      incluyendo, sin limitarse a: códigos SCAC, identificadores EDI
+      (ISA/GS), nombres de clientes, socios comerciales o proveedores,
+      servidores, rutas, configuraciones y formatos de intercambio.
+   h) Hacerse pasar por el Titular o usar sus identificadores para
+      generar, enviar o recibir documentos o transacciones.
+
+4. INFORMACIÓN CONFIDENCIAL
+   Cualquier información de negocio que aparezca o haya aparecido en el
+   Material, incluyendo su historial de versiones, es CONFIDENCIAL. Su
+   exposición pública fue no intencional y no constituye renuncia a su
+   carácter confidencial ni a los derechos del Titular. Quien tenga acceso
+   a dicha información debe abstenerse de usarla, divulgarla o conservarla.
+
+5. IDENTIFICADORES Y MARCAS
+   Los nombres, razones sociales, códigos SCAC e identificadores EDI
+   pertenecen a sus respectivos titulares. Su uso por terceros para
+   suplantar, operar o realizar transacciones a nombre de otra empresa
+   está prohibido y puede constituir fraude.
+
+6. CONSECUENCIAS
+   Cualquier uso no autorizado podrá dar lugar a acciones civiles,
+   penales y administrativas conforme a la legislación aplicable en
+   materia de derechos de autor, propiedad industrial, secretos
+   industriales y competencia desleal, en México, Estados Unidos y
+   cualquier otra jurisdicción competente, incluyendo la reclamación de
+   daños y perjuicios.
+
+7. SIN GARANTÍA
+   El Material se ofrece "TAL CUAL", sin garantía de ningún tipo. El
+   Titular no será responsable por ningún daño derivado de su uso no
+   autorizado.
+
+8. AUTORIZACIONES
+   Toda solicitud de autorización debe dirigirse a Servicios de Fletes y
+   Maniobras S. de R.L. de C.V. a través de sus canales oficiales. Solo
+   tiene validez una autorización por escrito firmada por un
+   representante legal del Titular.
+
+========================================================================
 ENGLISH
-This software and its source code are the property of Servicios de Fletes y
-Maniobras S. de R.L. de C.V. Public visibility of this code does NOT grant
-any license. Copying, modifying, distributing, sublicensing, selling or using
-this software, in whole or in part, is prohibited without prior written
-permission from the copyright holder.
+========================================================================
+
+1. OWNERSHIP
+   This software, its source code, documentation, structure, design,
+   business logic, formats, EDI mappings, configurations, sample files
+   and any information contained in this repository (collectively, the
+   "Material") are the exclusive property of Servicios de Fletes y
+   Maniobras S. de R.L. de C.V. (the "Owner").
+
+2. NO LICENSE
+   Public visibility of the Material does NOT grant any license,
+   permission or right, express or implied. This is not open-source
+   software. All rights not expressly granted in writing are reserved.
+
+3. STRICTLY PROHIBITED USES
+   Without the Owner's prior written permission, the following are
+   STRICTLY PROHIBITED, in whole or in part:
+   a) Copying, downloading, reproducing, cloning or storing the Material.
+   b) Using, running, installing or deploying the Material, for profit
+      or not.
+   c) Modifying, adapting, translating or creating derivative works.
+   d) Distributing, publishing, selling, sublicensing, renting or
+      transferring it.
+   e) Reverse engineering or extracting its logic, formats or mappings.
+   f) Using the Material, or any part of it, to train, fine-tune or feed
+      artificial intelligence or machine learning systems.
+   g) Using any business information, identifier or data that appears or
+      has appeared in the Material or its history, including but not
+      limited to: SCAC codes, EDI identifiers (ISA/GS), names of
+      customers, trading partners or suppliers, servers, routes,
+      configurations and interchange formats.
+   h) Impersonating the Owner or using its identifiers to create, send or
+      receive documents or transactions.
+
+4. CONFIDENTIAL INFORMATION
+   Any business information that appears or has appeared in the Material,
+   including its version history, is CONFIDENTIAL. Its public exposure
+   was unintentional and does not waive its confidential nature or any of
+   the Owner's rights. Anyone with access to such information must refrain
+   from using, disclosing or retaining it.
+
+5. IDENTIFIERS AND TRADEMARKS
+   Names, company names, SCAC codes and EDI identifiers belong to their
+   respective owners. Their use by third parties to impersonate, operate
+   or transact on behalf of another company is prohibited and may
+   constitute fraud.
+
+6. CONSEQUENCES
+   Any unauthorized use may result in civil, criminal and administrative
+   actions under the applicable copyright, industrial property, trade
+   secret and unfair competition laws of Mexico, the United States and
+   any other competent jurisdiction, including claims for damages.
+
+7. NO WARRANTY
+   The Material is provided "AS IS", without warranty of any kind. The
+   Owner shall not be liable for any damage arising from unauthorized use.
+
+8. PERMISSIONS
+   All permission requests must be directed to Servicios de Fletes y
+   Maniobras S. de R.L. de C.V. through its official channels. Only a
+   written authorization signed by a legal representative of the Owner
+   is valid.
+
+------------------------------------------------------------------------
+En caso de discrepancia entre versiones, prevalece la versión en español.
+In case of discrepancy between versions, the Spanish version prevails.
